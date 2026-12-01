@@ -37,6 +37,7 @@ from mcp_extensions_kit.contracts import (
     Completed,
     NeedsInput,
     TaskRecord,
+    text_result,
 )
 from mcp_extensions_kit.elicitation import FormRequest, UrlRequest
 from mcp_extensions_kit.store import SQLiteStore
@@ -305,6 +306,7 @@ async def error_of(awaitable) -> tuple[int, str, Any]:
 
 
 ACK = {"resultType": "complete"}
+TOOL_FAILED = text_result("The tool failed. It might have done part of its work.", is_error=True)
 
 # --- create -------------------------------------------------------------------------------------------
 
@@ -484,7 +486,7 @@ async def test_get_completed_inlines_a_valid_call_tool_result(db_path, clock):
 @anyio_test
 async def test_get_failed_carries_the_error(db_path, clock):
     async def broken(run_id, arguments, answers):
-        raise RuntimeError("x")
+        return None  # a contract violation is a server-side protocol failure
 
     async with open_store(db_path, clock) as store:
         manager = make_manager(store, {"job": Runner(broken)}, clock)
@@ -496,6 +498,23 @@ async def test_get_failed_carries_the_error(db_path, clock):
         assert wire["status"] == "failed"
         assert wire["error"] == {"code": INTERNAL_ERROR, "message": tasks._INTERNAL_MESSAGE}
         assert wire["statusMessage"] == tasks._FAILED_STATUS_MESSAGE
+
+
+@anyio_test
+async def test_a_runner_exception_completes_the_task_with_an_error_result(db_path, clock):
+    async def broken(run_id, arguments, answers):
+        raise RuntimeError("EXC-SECRET")
+
+    async with open_store(db_path, clock) as store:
+        manager = make_manager(store, {"job": Runner(broken)}, clock)
+        async with manager.run():
+            task_id = (await manager.create(call()))["taskId"]
+            await wait_status(store, task_id, "alice", "completed")
+            wire = await manager.get(task_id, "alice", TASKS_CAPS)
+        assert set(wire) == BASE_KEYS | {"result"}
+        assert wire["status"] == "completed"
+        assert wire["result"] == TOOL_FAILED
+        assert "EXC-SECRET" not in json.dumps(wire)
 
 
 @anyio_test
@@ -1414,7 +1433,7 @@ async def test_needs_input_a_mode_the_client_never_declared_fails_with_32021(db_
 
 
 @anyio_test
-async def test_runner_exceptions_become_a_generic_failure_and_are_logged_safely(db_path, clock, caplog):
+async def test_runner_exceptions_become_a_generic_error_result_and_are_logged_safely(db_path, clock, caplog):
     caplog.set_level(logging.DEBUG)
     markers = ("ARG-SECRET-1", "ANS-SECRET-2", "EXC-SECRET-3")
 
@@ -1434,10 +1453,10 @@ async def test_runner_exceptions_become_a_generic_failure_and_are_logged_safely(
             ]
             await wait_status(store, task_id, "alice", "input_required")
             await manager.update(task_id, "alice", {"q1": accept(markers[1])})
-            await wait_status(store, task_id, "alice", "failed")
+            await wait_status(store, task_id, "alice", "completed")
             wire = await manager.get(task_id, "alice", FORM_CAPS)
-    assert wire["error"] == {"code": INTERNAL_ERROR, "message": tasks._INTERNAL_MESSAGE}
-    assert wire["statusMessage"] == tasks._FAILED_STATUS_MESSAGE
+    assert wire["status"] == "completed" and wire["result"] == TOOL_FAILED
+    assert "error" not in wire
     shown = json.dumps(wire) + caplog.text
     for marker in markers:
         assert marker not in shown
@@ -1456,13 +1475,15 @@ async def test_mcp_errors_from_the_runner_are_not_passed_on(db_path, clock, capl
         raise MCPError(-32000, "EXC-SECRET-MCP", {"leak": "EXC-SECRET-MCP"})
 
     record, _, _ = await run_one(db_path, clock, fn)
-    assert record.status == "failed"
-    assert record.error == {"code": INTERNAL_ERROR, "message": tasks._INTERNAL_MESSAGE}
+    assert record.status == "completed" and record.error is None
+    assert record.result == TOOL_FAILED
     assert "EXC-SECRET-MCP" not in caplog.text and "EXC-SECRET-MCP" not in str(record)
 
 
 @anyio_test
-async def test_a_runner_raising_cancelled_on_its_own_fails_the_task_and_the_worker_lives(db_path, clock):
+async def test_a_runner_raising_cancelled_on_its_own_completes_with_an_error_and_the_worker_lives(
+    db_path, clock
+):
     async def fn(run_id, arguments, answers):
         if len(runner.calls) == 1:
             raise anyio.get_cancelled_exc_class()()
@@ -1473,10 +1494,10 @@ async def test_a_runner_raising_cancelled_on_its_own_fails_the_task_and_the_work
         manager = make_manager(store, {"job": runner}, clock)
         async with manager.run():
             first = (await manager.create(call()))["taskId"]
-            record = await wait_status(store, first, "alice", "failed")
+            record = await wait_status(store, first, "alice", "completed")
             second = (await manager.create(call()))["taskId"]
             await wait_status(store, second, "alice", "completed")
-        assert record.error == {"code": INTERNAL_ERROR, "message": tasks._INTERNAL_MESSAGE}
+        assert record.result == TOOL_FAILED and record.error is None
         assert len(runner.calls) == 2
 
 
@@ -1559,7 +1580,7 @@ async def test_a_finish_that_committed_before_the_error_is_final(db_path, clock)
 
 
 @anyio_test
-async def test_a_failure_that_cannot_be_stored_leaves_the_task_working(db_path, clock):
+async def test_an_error_result_that_cannot_be_stored_leaves_the_task_working(db_path, clock):
     async def broken(run_id, arguments, answers):
         raise RuntimeError("x")
 
@@ -1573,7 +1594,7 @@ async def test_a_failure_that_cannot_be_stored_leaves_the_task_working(db_path, 
             record = await store.inner.get_task(task_id, "alice")
             assert record is not None and record.status == "working"
             clock.advance(LEASE + 1)
-            await wait_status(store, task_id, "alice", "failed")
+            await wait_status(store, task_id, "alice", "completed")
         assert len(runner.calls) == 2
 
 
@@ -1704,8 +1725,9 @@ async def test_logs_and_responses_do_not_contain_user_data(db_path, clock, caplo
                 await wait_status(store, task_id, "alice", "input_required")
             await manager.update(ids[0], "alice", {"q1": accept(answer_marker)})
             await manager.update(ids[1], "alice", {"q1": {"action": "decline"}})
+            await wait_status(store, ids[0], "alice", "completed")
+            await wait_status(store, ids[1], "alice", "failed")
             for task_id in ids:
-                await wait_status(store, task_id, "alice", "failed")
                 seen.append(json.dumps(await manager.get(task_id, "alice", FORM_CAPS)))
             seen.append(json.dumps(await manager.cancel(ids[0], "alice")))
     everything = "\n".join(seen) + caplog.text

@@ -51,6 +51,7 @@ from .contracts import (
     TaskRecord,
     invalid_params,
     missing_capability,
+    text_result,
 )
 from .elicitation import parse_answer, parse_request, require_modes
 
@@ -70,12 +71,17 @@ _INTERNAL_MESSAGE = "Internal error"
 _FAILED_STATUS_MESSAGE = "The task failed"
 
 _ACK: JSON = {"resultType": "complete"}
+_TOOL_FAILED_TEXT = "The tool failed. It might have done part of its work."
 _ABANDONED = object()  # what a run yields when its lease was lost or the user cancelled it
 
 
 def _not_found() -> MCPError:
     # One error for unknown, expired and other users' tasks, so that ids cannot be probed.
     return invalid_params("Task not found")
+
+
+def _tool_failed_result() -> JSON:
+    return text_result(_TOOL_FAILED_TEXT, is_error=True)
 
 
 def _internal_error() -> JSON:
@@ -349,7 +355,9 @@ class TaskManager:
         # when the lease ends, and the Runner contract makes running it again safe.
         try:
             if isinstance(outcome, _RunnerFailed):
-                await self._finish_error(record, owner, _internal_error(), _FAILED_STATUS_MESSAGE)
+                # A tool that raised is a tool error, not a JSON-RPC error: the spec reserves `failed`
+                # for the latter. Same text as the inline path in server.py.
+                await self._store.finish_task(record.task_id, owner, result=_tool_failed_result())
             elif isinstance(outcome, Completed):
                 result = _checked_result(outcome.result)
                 await self._store.finish_task(record.task_id, owner, result=result)
