@@ -39,6 +39,27 @@ def digest(value: Any) -> str:
     return hashlib.sha256(canonical_json(value).encode()).hexdigest()
 
 
+def _json_value(value: Any) -> Any:
+    """`value` with every integral float made an int, so that 1 and 1.0 compare equal.
+
+    JSON has one number type: JSON Schema equality, which the file-upload draft uses to compare
+    arguments, ignores how a number is written. Non-finite floats are left as they are, and
+    canonical_json rejects them.
+    """
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, dict):
+        return {key: _json_value(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_json_value(item) for item in value]
+    return value
+
+
+def arguments_digest(arguments: Any) -> str:
+    """Digest of tool arguments compared as JSON values: key order and number notation don't count."""
+    return digest(_json_value(arguments))
+
+
 def invalid_params(message: str) -> MCPError:
     return MCPError(INVALID_PARAMS, message)
 
@@ -67,7 +88,7 @@ class CallInfo:
 
     @property
     def binding(self) -> Binding:
-        return Binding(self.principal, "tools/call", self.tool, digest(self.arguments))
+        return Binding(self.principal, "tools/call", self.tool, arguments_digest(self.arguments))
 
     def extension(self, identifier: str) -> JSON | None:
         """The client's settings for an extension, or None if this request did not declare it.
