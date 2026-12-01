@@ -1,6 +1,8 @@
 # mcp-extensions-kit
 
-MCP 스펙 `2026-07-28`의 확장 기능 네 가지를 **하나의 Python MCP 서버**에서 제공하는 라이브러리입니다. 확장 기능 사이의 처리를 맞추고 실패 상황에서도 안전하게 동작하도록 만들었습니다. 사용자 질문과 장시간 작업은 [LangGraph](https://github.com/langchain-ai/langgraph)로 실행합니다.
+MCP 스펙 `2026-07-28`의 확장 기능 네 가지를 갖춘 **MCP 서버를 만드는 Python 라이브러리이자 틀**입니다. 이 라이브러리로 서버를 만들면 네 기능을 함께 제공할 수 있고, 질문·재요청, 파일 확인, 서버 재시작 같은 공통 처리를 라이브러리가 맡습니다. 개발자는 도구의 업무 로직만 작성하면 됩니다. 사용자 질문과 장시간 작업은 [LangGraph](https://github.com/langchain-ai/langgraph)로 실행합니다.
+
+이 라이브러리로 만든 서버는 다음 기능을 쓸 수 있습니다.
 
 | 기능 | 하는 일 |
 |---|---|
@@ -19,7 +21,7 @@ MCP 스펙 `2026-07-28`의 확장 기능 네 가지를 **하나의 Python MCP �
 - **기존 구현은 기능별로 흩어져 있었습니다.** 네 기능을 한 서버에 함께 제공하고 서로 맞물리게 처리하는 Python 라이브러리는 찾지 못했습니다([조사 결과](docs/reference-implementations.md)).
 - **어려운 문제는 프로토콜보다 실패 처리에 있었습니다.** 같은 승인을 두 번 쓰는 문제, 파일이 도착하기 전에 도구를 실행하는 문제, 재시작 뒤 작업이 사라지거나 두 번 실행되는 문제, 다른 사용자의 작업에 접근하는 문제를 직접 막아야 했습니다.
 
-그래서 이 라이브러리는 **도구 개발자가 업무 로직만 작성하면** 위 문제를 라이브러리가 처리하도록 만들었습니다.
+그래서 이런 공통 처리를 서버마다 다시 구현하지 않도록 **틀로 만들었습니다.** 개발자는 도구의 업무 로직만 작성하고, 위 문제는 라이브러리가 처리합니다. 로드맵은 [Issues](https://github.com/lsmman/mcp-extensions-kit/issues)와 [마일스톤](https://github.com/lsmman/mcp-extensions-kit/milestones)에 있습니다.
 
 ## 빠른 시작
 
@@ -34,7 +36,7 @@ uv run python examples/demo_server.py   # 터미널 1
 uv run python examples/demo_client.py   # 터미널 2
 ```
 
-데모 클라이언트는 MCP 요청을 직접 보내 네 기능을 차례로 실행합니다.
+데모는 이 라이브러리로 만든 예제 서버입니다. 데모 클라이언트가 MCP 요청을 직접 보내 네 기능을 차례로 실행합니다.
 
 ```text
 == discover: ['io.modelcontextprotocol/files', 'io.modelcontextprotocol/skills', 'io.modelcontextprotocol/tasks']
