@@ -10,6 +10,7 @@ import base64
 import contextlib
 import hashlib
 import itertools
+import json
 import logging
 import os
 import socket
@@ -2938,5 +2939,112 @@ def test_a_used_graph_state_is_rejected_even_without_answers_and_concurrent_retr
             # Used: asking again with no answer must not turn into a new question.
             again = await rpc.tool("plan_inline", {"topic": "x"}, state=state)
             assert again.status_code == 400 and error(again)["code"] == -32602
+
+    anyio.run(main)
+
+
+# --- Review fixes ---
+
+
+def token_rows(tmp_path: Path) -> int:
+    db = tmp_path / "data" / "tasks.db"
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        return conn.execute("select count(*) from tokens").fetchone()[0]
+
+
+def test_expired_single_use_tokens_are_deleted_without_any_task_graph(tmp_path):
+    async def main():
+        clock = Clock()
+        server, fx = build(tmp_path, clock=clock, graphs=False)
+        async with serving(server) as rpc:
+            for i in range(5):
+                _, state, _ = await first_question(rpc, "approve", {"item": f"d{i}"})
+                done = await rpc.ok("approve", {"item": f"d{i}"}, state=state, answers={"confirm": accept()})
+                assert text(done) == "deleted"
+            assert token_rows(tmp_path) == 5
+            await server._cleanup_pass()
+            assert token_rows(tmp_path) == 5, "not expired yet"
+            clock.now += 3 * 86_400
+            await server._cleanup_pass()
+            assert token_rows(tmp_path) == 0
+
+    anyio.run(main)
+
+
+def test_a_failing_token_cleanup_logs_only_the_type(tmp_path, caplog):
+    watch_logs(caplog)
+
+    async def main():
+        server, _ = build(tmp_path, graphs=False)
+        async with serving(server) as rpc:
+
+            async def broken():
+                raise OSError(SECRET)
+
+            server._store.delete_expired = broken
+            await server._cleanup_pass()
+            assert text(await rpc.ok("echo", {"msg": "up"})) == "echo:up"
+
+    anyio.run(main)
+    assert "OSError" in caplog.text and SECRET not in caplog.text
+
+
+async def raw_call(rpc: Rpc, name: str, arguments_json: str, state: str | None = None) -> httpx.Response:
+    """A tools/call whose arguments are written as raw JSON text, so 1e999 and NaN can be sent."""
+    method = "tools/call"
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": PV,
+        CALLS: rpc.caps,
+    }
+    extra = f', "requestState": {json.dumps(state)}' if state else ""
+    body = (
+        f'{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"name":"{name}",'
+        f'"arguments":{arguments_json},"_meta":{json.dumps(meta)}{extra}}}}}'
+    )
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": PV,
+        "Mcp-Method": method,
+        "Mcp-Name": name,
+    }
+    return await rpc.http.post("/mcp", content=body.encode(), headers=headers)
+
+
+@pytest.mark.parametrize("number", ["1e999", "-1e999", "NaN", "Infinity"])
+def test_non_finite_numbers_are_rejected_before_anything_runs(tmp_path, number):
+    async def main():
+        server, fx = build(tmp_path)
+        add_file_tools(server, fx)
+
+        @server.tool("numbers", description="d", input_schema=schema(n={"type": "number"}))
+        async def numbers(call):
+            fx.started.append("numbers")
+            call.ask("q", FormRequest("Go?", CONFIRM))
+            return "x"
+
+        @server.tool("numbers_file", description="d", input_schema=schema(n={"type": "number"}),
+                     files={"doc": FileSpec(accept=("text/plain",), max_size=10)})  # fmt: skip
+        async def numbers_file(call):
+            fx.started.append("numbers_file")
+            return "x"
+
+        builder = StateGraph(GState)
+        builder.add_node("n", lambda s: fx.runs.append("graph") or {})
+        builder.add_edge(START, "n")
+        builder.add_edge("n", END)
+        server.graph_tool(
+            "numbers_graph", builder, description="d", input_schema=schema(n={"type": "number"}), task=False
+        )
+        async with serving(server) as rpc:
+            for name in ("numbers", "numbers_file", "numbers_graph"):
+                r = await raw_call(rpc, name, f'{{"n": {number}}}')
+                assert r.status_code == 200, (name, r.text)
+                result = r.json()["result"]
+                assert result["isError"] is True and result["resultType"] == "complete", (name, result)
+                assert "number that JSON cannot represent" in text(result), (name, result)
+                assert "requestState" not in result and "uploads" not in result
+            assert fx.started == [] and fx.runs == []
+            assert checkpoint_rows(tmp_path) == 0 and task_rows(tmp_path) == 0
 
     anyio.run(main)

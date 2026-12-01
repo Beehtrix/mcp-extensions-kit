@@ -70,6 +70,7 @@ from .contracts import (
     ElicitAnswer,
     FileStorage,
     NeedsInput,
+    canonical_json,
     digest,
     invalid_params,
     missing_capability,
@@ -315,6 +316,11 @@ def _parse_public_url(value: Any) -> tuple[str, str]:
     if parts.scheme == "http" and host not in _LOCAL_HOSTS:
         raise ValueError("public_url may use http only for localhost")
     return host, parts.netloc
+
+
+def _is_size_error(exc: ValueError) -> bool:
+    """StateCodec.seal's own message for a token that is too long (it has no separate type)."""
+    return str(exc) == "state is too large"
 
 
 def _modern(version: str) -> bool:
@@ -783,6 +789,9 @@ class ExtensionServer:
             await self._cleanup_pass()
 
     async def _cleanup_pass(self) -> None:
+        # Expired single-use tokens exist without any task graph, so this always runs. A task manager
+        # does the same; deleting twice is harmless.
+        await self._delete_expired_task_runs()
         try:
             await self._storage.delete_older_than(self._clock() - _FILE_RETENTION)
         except Exception as exc:
@@ -907,6 +916,10 @@ class ExtensionServer:
         problem = _validate_arguments(tool.validator, info.arguments)
         if problem is not None:
             return text_result(problem, is_error=True)
+        try:
+            canonical_json(info.arguments)  # also what the argument digest of every state uses
+        except (ValueError, RecursionError):
+            return text_result("The arguments contain a number that JSON cannot represent.", is_error=True)
         if tool.kind == "graph":
             result = await self._call_graph(tool, info, params)
         else:
@@ -1048,7 +1061,9 @@ class ExtensionServer:
             }
             try:
                 state = self._codec.seal(ASK_PURPOSE, payload, binding=info.binding, expires_at=flow.exp)
-            except ValueError:
+            except ValueError as exc:
+                if not _is_size_error(exc):
+                    raise
                 return text_result("The question state is too large to send.", is_error=True)
         return {"resultType": "input_required", "inputRequests": {key: wire}, "requestState": state}
 
@@ -1141,8 +1156,10 @@ class ExtensionServer:
         except MCPError:
             await self._forget(runner, run_id)  # a question that cannot be shown can never be answered
             raise
-        except ValueError:
+        except ValueError as exc:
             await self._forget(runner, run_id)
+            if not _is_size_error(exc):
+                raise
             return text_result("The question state is too large to send.", is_error=True)
         return {"resultType": "input_required", "inputRequests": outcome.requests, "requestState": state}
 
