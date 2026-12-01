@@ -277,6 +277,10 @@ BAD_METADATA = {
     "name int": changed(BASE, name=5),
     "name null": changed(BASE, name=None),
     "name empty": changed(BASE, name=""),
+    "name slash": changed(BASE, name="../../CANARY/passwd"),
+    "name backslash": changed(BASE, name="..\\CANARY.pdf"),
+    "name dot": changed(BASE, name="."),
+    "name dotdot": changed(BASE, name=".."),
     "name too long": changed(BASE, name="N" * 256),
     "name newline": changed(BASE, name="CANARY\nx"),
     "name nul": changed(BASE, name="CANARY\x00"),
@@ -410,6 +414,23 @@ def test_missing_argument_is_skipped_but_explicit_null_is_an_error():
     assert env.receive(make_call({}, caps={}), optional) == {}
     with pytest.raises(FileInputError):
         env.receive(make_call({"file": file_obj(b""), "other": None}, caps={}), optional)
+
+
+def test_path_like_names_are_rejected_on_the_second_call_too():
+    env = Env()
+    call, result = first_call(env)
+    env.stage(result, {"f1": b"hello"})
+    for name in ("../../etc/passwd", "a\\b", ".", ".."):
+        bad = make_call({**call.arguments, "file": changed(call.arguments["file"], name=name)})
+        with pytest.raises(FileInputError):
+            env.receive(bad, {"file": SPEC}, result["requestState"])
+
+
+def test_ordinary_names_with_dots_and_spaces_are_accepted():
+    env = Env()
+    for name in ("report v2.final.csv", ".hidden", "a..b", "..x"):
+        call = make_call({"file": changed(file_obj(b""), name=name)}, caps={})
+        assert env.receive(call, {"file": SPEC})["file"].name == name
 
 
 # --- Capability --------------------------------------------------------------

@@ -189,7 +189,15 @@ def _parse_one(arg: str, value: Any, spec: FileSpec) -> _Meta:
     name = None
     if "name" in value:
         name = value["name"]
-        if not isinstance(name, str) or not 1 <= len(name) <= _MAX_NAME_LENGTH or _has_control(name):
+        # A name is only a label and never a path, so anything that could walk a path is refused.
+        if (
+            not isinstance(name, str)
+            or not 1 <= len(name) <= _MAX_NAME_LENGTH
+            or _has_control(name)
+            or "/" in name
+            or "\\" in name
+            or name in (".", "..")
+        ):
             raise _reject(arg, "invalid name")
     mime_type = value.get("mimeType")
     if not isinstance(mime_type, str) or not _MIME_RE.fullmatch(mime_type):
