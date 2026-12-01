@@ -1,0 +1,1462 @@
+"""Tests for GraphRunner and ask_user, with real StateGraphs and real checkpointers.
+
+A "restart" closes the saver, opens the same file with a new saver and builds a new GraphRunner.
+Node executions are counted in a file, so counts also work across processes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import operator
+import os
+import sqlite3
+import subprocess
+import sys
+import textwrap
+import time
+from collections import Counter
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated, Any, TypedDict
+
+import anyio
+import pytest
+from langchain_core.messages import AnyMessage, HumanMessage
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.types import Send, interrupt
+from mcp.shared.exceptions import MCPError
+from pydantic import BaseModel
+from pydantic_core import to_jsonable_python
+
+from mcp_extensions_kit import graph as graph_module
+from mcp_extensions_kit.contracts import INVALID_PARAMS, Completed, NeedsInput
+from mcp_extensions_kit.elicitation import FormRequest, UrlRequest
+from mcp_extensions_kit.graph import GraphRunner, UnsupportedInterrupt, ask_user
+
+# --- Helpers ---------------------------------------------------------------------------------
+
+
+class Die(BaseException):
+    """Stands in for a process that is gone. Not an Exception, so nothing may swallow it."""
+
+
+class Log:
+    """Counts node executions in a file, so a separate process can add to the same count."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def add(self, label: str) -> None:
+        with open(self.path, "a") as f:
+            f.write(label + "\n")
+
+    def counts(self) -> Counter[str]:
+        if not self.path.exists():
+            return Counter()
+        return Counter(self.path.read_text().split())
+
+
+@pytest.fixture
+def log(tmp_path: Path) -> Log:
+    return Log(tmp_path / "runs.log")
+
+
+def form(message: str = "Name?") -> FormRequest:
+    schema = {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+    return FormRequest(message, schema)
+
+
+def accept(value: str) -> dict[str, Any]:
+    return {"action": "accept", "content": {"name": value}}
+
+
+def sole(outcome: Any) -> str:
+    assert isinstance(outcome, NeedsInput)
+    assert len(outcome.requests) == 1
+    return next(iter(outcome.requests))
+
+
+def ids(outcome: Any) -> set[str]:
+    assert isinstance(outcome, NeedsInput)
+    return set(outcome.requests)
+
+
+def structured(outcome: Any) -> dict[str, Any]:
+    assert isinstance(outcome, Completed)
+    return outcome.result["structuredContent"]
+
+
+@asynccontextmanager
+async def runner_on(
+    db: Path, builder: StateGraph, name: str = "g", **kwargs: Any
+) -> AsyncIterator[GraphRunner]:
+    async with AsyncSqliteSaver.from_conn_string(str(db)) as saver:
+        yield GraphRunner(builder, saver, name=name, **kwargs)
+
+
+class Free(TypedDict, total=False):
+    who: str
+    greeting: str
+    nested: dict
+    got: dict
+
+
+def linear(*nodes: tuple[str, Callable[..., Any]], state: type = Free) -> StateGraph:
+    builder = StateGraph(state)
+    previous = START
+    for name, fn in nodes:
+        builder.add_node(name, fn)
+        builder.add_edge(previous, name)
+        previous = name
+    builder.add_edge(previous, END)
+    return builder
+
+
+class Trail(TypedDict, total=False):
+    trail: list[str]
+    answers: list[Any]
+
+
+def build_ask(log: Log) -> StateGraph:
+    """prep -> ask (one question) -> finish. `prep` and `finish` are counted."""
+
+    def prep(state: Trail) -> Trail:
+        log.add("prep")
+        return {"trail": ["prep"]}
+
+    def ask(state: Trail) -> Trail:
+        log.add("ask")
+        return {"answers": [ask_user(form()).to_json()]}
+
+    def finish(state: Trail) -> Trail:
+        log.add("finish")
+        return {"trail": [*state["trail"], "finish"]}
+
+    return linear(("prep", prep), ("ask", ask), ("finish", finish), state=Trail)
+
+
+class Flags:
+    boom = False
+    slow = False
+    raise_die = False
+
+
+def build_two(log: Log, flags: Flags) -> StateGraph:
+    """One node with two questions, and a failure between them when `flags.boom` is set."""
+
+    def node(state: Trail) -> Trail:
+        log.add("node")
+        first = ask_user(form("first")).content["name"]
+        log.add("after-first")
+        if flags.boom:
+            raise RuntimeError("boom")
+        if flags.raise_die:
+            raise Die("gone")
+        second = ask_user(form("second")).content["name"]
+        return {"answers": [first, second]}
+
+    return linear(("node", node), state=Trail)
+
+
+# --- Basic runs --------------------------------------------------------------------------------
+
+
+def test_run_without_questions_completes_with_json_and_structured_content():
+    def greet(state: dict) -> dict:
+        return {"greeting": f"안녕 {state['who']}"}
+
+    async def main():
+        runner = GraphRunner(linear(("greet", greet)), InMemorySaver(), name="g")
+        outcome = await runner.advance("r1", {"who": "세계"}, {})
+        assert isinstance(outcome, Completed)
+        result = outcome.result
+        assert result["resultType"] == "complete"
+        assert result["structuredContent"] == {"who": "세계", "greeting": "안녕 세계"}
+        assert result["content"] == [
+            {"type": "text", "text": json.dumps(result["structuredContent"], ensure_ascii=False)}
+        ]
+        assert "안녕" in result["content"][0]["text"]  # not escaped
+
+    anyio.run(main)
+
+
+def test_question_then_answer_completes_and_node_sees_validated_answer(tmp_path, log):
+    async def main():
+        async with runner_on(tmp_path / "g.db", build_ask(log)) as runner:
+            paused = await runner.advance("r1", {}, {})
+            key = sole(paused)
+            assert paused.requests[key] == form().to_wire()
+            done = await runner.advance("r1", {}, {key: accept("Ada")})
+        assert structured(done) == {
+            "trail": ["prep", "finish"],
+            "answers": [{"action": "accept", "content": {"name": "Ada"}}],
+        }
+        assert log.counts() == {"prep": 1, "ask": 2, "finish": 1}
+
+    anyio.run(main)
+
+
+def test_to_input_gets_a_copy_of_the_arguments():
+    arguments = {"nested": {"n": 1}}
+
+    def to_input(args: dict) -> dict:
+        args["nested"]["n"] = 99
+        return args
+
+    async def main():
+        runner = GraphRunner(linear(("n", lambda s: {})), InMemorySaver(), name="g", to_input=to_input)
+        outcome = await runner.advance("r1", arguments, {})
+        assert structured(outcome)["nested"] == {"n": 99}
+        assert arguments == {"nested": {"n": 1}}
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("action", ["decline", "cancel"])
+def test_decline_and_cancel_answers_reach_the_node_without_content(tmp_path, log, action):
+    async def main():
+        async with runner_on(tmp_path / "g.db", build_ask(log)) as runner:
+            key = sole(await runner.advance("r1", {}, {}))
+            done = await runner.advance("r1", {}, {key: {"action": action, "content": {"name": "x"}}})
+        assert structured(done)["answers"] == [{"action": action}]
+
+    anyio.run(main)
+
+
+def test_url_request_round_trip(tmp_path):
+    def node(state: dict) -> dict:
+        answer = ask_user(UrlRequest("Sign in", "https://example.com/auth"))
+        return {"got": answer.to_json()}
+
+    async def main():
+        runner = GraphRunner(linear(("n", node)), InMemorySaver(), name="g")
+        paused = await runner.advance("r1", {}, {})
+        key = sole(paused)
+        assert paused.requests[key]["params"]["mode"] == "url"
+        done = await runner.advance("r1", {}, {key: {"action": "accept", "content": {"junk": 1}}})
+        assert structured(done)["got"] == {"action": "accept"}
+
+    anyio.run(main)
+
+
+def test_bad_answer_is_rejected_before_anything_runs(tmp_path, log):
+    async def main():
+        async with runner_on(tmp_path / "g.db", build_ask(log)) as runner:
+            key = sole(await runner.advance("r1", {}, {}))
+            before = log.counts()
+            for bad in ({"action": "accept", "content": {"name": 5}}, {"action": "maybe"}, "yes", None):
+                with pytest.raises(MCPError) as caught:
+                    await runner.advance("r1", {}, {key: bad})
+                assert caught.value.error.code == INVALID_PARAMS
+            assert log.counts() == before
+            # The question is still pending, and a good answer still works.
+            assert sole(await runner.advance("r1", {}, {})) == key
+            assert isinstance(await runner.advance("r1", {}, {key: accept("ok")}), Completed)
+
+    anyio.run(main)
+
+
+# --- Restart ------------------------------------------------------------------------------------
+
+
+def test_continues_after_closing_and_reopening_the_saver(tmp_path, log):
+    db = tmp_path / "g.db"
+
+    async def main():
+        async with runner_on(db, build_ask(log)) as runner:
+            key = sole(await runner.advance("r1", {}, {}))
+        async with runner_on(db, build_ask(log)) as runner:
+            # Still asking after the restart, with the same key.
+            assert sole(await runner.advance("r1", {}, {})) == key
+        async with runner_on(db, build_ask(log)) as runner:
+            done = await runner.advance("r1", {}, {key: accept("Ada")})
+        assert structured(done)["trail"] == ["prep", "finish"]
+        assert log.counts()["prep"] == 1  # the finished node did not run again
+
+    anyio.run(main)
+
+
+def test_two_questions_in_one_node_have_different_ids_across_a_restart(tmp_path, log):
+    db = tmp_path / "g.db"
+
+    async def main():
+        async with runner_on(db, build_two(log, Flags())) as runner:
+            first = sole(await runner.advance("r1", {}, {}))
+        async with runner_on(db, build_two(log, Flags())) as runner:
+            second_out = await runner.advance("r1", {}, {first: accept("A")})
+            second = sole(second_out)
+            assert second != first
+            assert second_out.requests[second]["params"]["message"] == "second"
+        async with runner_on(db, build_two(log, Flags())) as runner:
+            done = await runner.advance("r1", {}, {first: accept("A"), second: accept("B")})
+        assert structured(done)["answers"] == ["A", "B"]
+
+    anyio.run(main)
+
+
+class Loop(TypedDict, total=False):
+    names: Annotated[list[str], operator.add]
+
+
+def test_loop_asks_the_same_question_every_iteration_with_new_ids(tmp_path):
+    def ask(state: Loop) -> Loop:
+        return {"names": [ask_user(form("same question")).content["name"]]}
+
+    def more(state: Loop) -> str:
+        return "ask" if len(state["names"]) < 3 else END
+
+    builder = StateGraph(Loop)
+    builder.add_node("ask", ask)
+    builder.add_edge(START, "ask")
+    builder.add_conditional_edges("ask", more, ["ask", END])
+
+    async def main():
+        seen: list[str] = []
+        answered: dict[str, Any] = {}
+        for n, name in enumerate("abc"):
+            async with runner_on(tmp_path / "g.db", builder) as runner:  # a restart each round
+                # Everything answered so far is sent again: old answers must never be reused.
+                out = await runner.advance("r1", {}, dict(answered))
+                key = sole(out)
+                assert key not in seen
+                seen.append(key)
+                answered[key] = accept(name)
+                if n == 2:
+                    done = await runner.advance("r1", {}, dict(answered))
+        assert len(set(seen)) == 3
+        assert structured(done)["names"] == ["a", "b", "c"]
+
+    anyio.run(main)
+
+
+# --- Stale, unknown and partial answers ---------------------------------------------------------
+
+
+def test_an_old_answer_is_never_given_to_the_next_question(tmp_path, log):
+    async def main():
+        async with runner_on(tmp_path / "g.db", build_two(log, Flags())) as runner:
+            first = sole(await runner.advance("r1", {}, {}))
+            out = await runner.advance("r1", {}, {first: accept("A")})
+            second = sole(out)
+            # The first question is used up. Sending its answer again, or an unknown key, changes nothing.
+            again = await runner.advance("r1", {}, {first: accept("OTHER"), "nope": accept("x")})
+            assert sole(again) == second
+            done = await runner.advance("r1", {}, {first: accept("OTHER"), second: accept("B")})
+        assert structured(done)["answers"] == ["A", "B"]
+
+    anyio.run(main)
+
+
+def test_answers_for_a_finished_run_are_ignored_and_nothing_runs(tmp_path, log):
+    async def main():
+        async with runner_on(tmp_path / "g.db", build_ask(log)) as runner:
+            key = sole(await runner.advance("r1", {}, {}))
+            done = await runner.advance("r1", {}, {key: accept("A")})
+            counts = log.counts()
+            again = await runner.advance("r1", {}, {key: accept("B"), "unknown": accept("C")})
+            assert again == done
+            assert log.counts() == counts
+
+    anyio.run(main)
+
+
+def test_unknown_answers_for_a_pending_run_are_ignored(tmp_path, log):
+    async def main():
+        async with runner_on(tmp_path / "g.db", build_ask(log)) as runner:
+            key = sole(await runner.advance("r1", {}, {}))
+            before = log.counts()
+            out = await runner.advance("r1", {}, {"made-up": accept("x"), "": accept("y")})
+            assert sole(out) == key
+            assert log.counts() == before
+
+    anyio.run(main)
+
+
+class Fan(TypedDict, total=False):
+    names: list[str]
+    out: Annotated[list[str], operator.add]
+
+
+def build_fan(log: Log) -> StateGraph:
+    """Three workers in parallel through Send. Two ask a question, one does not."""
+
+    def start(state: Fan) -> Fan:
+        log.add("start")
+        return {}
+
+    def fan(state: Fan) -> list[Send]:
+        return [Send("worker", {"name": n}) for n in state["names"]]
+
+    def worker(state: dict) -> Fan:
+        name = state["name"]
+        log.add(f"worker-{name}")
+        if name == "plain":
+            return {"out": ["plain"]}
+        return {"out": [f"{name}={ask_user(form(name)).content['name']}"]}
+
+    builder = StateGraph(Fan)
+    builder.add_node("start", start)
+    builder.add_node("worker", worker)
+    builder.add_edge(START, "start")
+    builder.add_conditional_edges("start", fan, ["worker"])
+    builder.add_edge("worker", END)
+    return builder
+
+
+def test_parallel_questions_with_partial_answers_run_nothing(tmp_path, log):
+    async def main():
+        async with runner_on(tmp_path / "g.db", build_fan(log)) as runner:
+            args = {"names": ["a", "plain", "b"]}
+            paused = await runner.advance("r1", args, {})
+            keys = ids(paused)
+            assert len(keys) == 2
+            by_message = {w["params"]["message"]: k for k, w in paused.requests.items()}
+            before = log.counts()
+            assert before["start"] == 1 and before["worker-plain"] == 1
+
+            # One answer is not enough: every pending question comes back and nothing runs.
+            partial = await runner.advance("r1", args, {by_message["a"]: accept("A")})
+            assert partial == paused
+            assert log.counts() == before
+
+        async with runner_on(tmp_path / "g.db", build_fan(log)) as runner:  # restart, still paused
+            done = await runner.advance(
+                "r1", args, {by_message["a"]: accept("A"), by_message["b"]: accept("B")}
+            )
+        assert sorted(structured(done)["out"]) == ["a=A", "b=B", "plain"]
+        counts = log.counts()
+        assert counts["start"] == 1
+        assert counts["worker-plain"] == 1  # the branch that finished earlier did not run again
+
+    anyio.run(main)
+
+
+# --- The crash window after an answer was stored -------------------------------------------------
+
+
+def test_langgraph_still_lists_an_answered_question_as_pending_after_the_node_failed(log):
+    """Documents the LangGraph behavior that the window handling depends on."""
+
+    async def main():
+        flags = Flags()
+        saver = InMemorySaver()
+        runner = GraphRunner(build_two(log, flags), saver, name="g")
+        first = sole(await runner.advance("r1", {}, {}))
+        flags.boom = True
+        with pytest.raises(RuntimeError, match="boom"):
+            await runner.advance("r1", {}, {first: accept("A")})
+
+        config = runner._config(runner._thread_id("r1"))
+        snapshot = await runner._graph.aget_state(config)
+        assert [i.id for t in snapshot.tasks for i in t.interrupts] == [first]  # looks unanswered
+        stored = (await saver.aget_tuple(config)).pending_writes
+        assert [(c, v) for _, c, v in stored if c == "__resume__"] == [("__resume__", [accept("A")])]
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("retry_answers", ["none", "same", "other"])
+def test_node_fails_after_its_first_answer_was_stored(log, retry_answers):
+    async def main():
+        flags = Flags()
+        runner = GraphRunner(build_two(log, flags), InMemorySaver(), name="g")
+        first = sole(await runner.advance("r1", {}, {}))
+        flags.boom = True
+        with pytest.raises(RuntimeError):
+            await runner.advance("r1", {}, {first: accept("A")})
+        flags.boom = False
+
+        retry = {
+            "none": {},
+            "same": {first: accept("A")},
+            "other": {first: accept("OTHER")},
+        }[retry_answers]
+        out = await runner.advance("r1", {}, retry)
+        # The first answer was used already. The real pending question is the second one, and the
+        # first answer must not have been given to it.
+        second = sole(out)
+        assert second != first
+        assert out.requests[second]["params"]["message"] == "second"
+
+        done = await runner.advance("r1", {}, {first: accept("OTHER"), second: accept("B")})
+        assert structured(done)["answers"] == ["A", "B"]
+
+    anyio.run(main)
+
+
+def test_a_node_that_dies_after_its_first_answer_stores_nothing_so_the_answer_is_sent_again(log):
+    """A BaseException is how a dying process looks to LangGraph: nothing is committed."""
+
+    async def main():
+        flags = Flags()
+        runner = GraphRunner(build_two(log, flags), InMemorySaver(), name="g")
+        first = sole(await runner.advance("r1", {}, {}))
+        flags.raise_die = True
+        with pytest.raises(Die):
+            await runner.advance("r1", {}, {first: accept("A")})
+        flags.raise_die = False
+
+        assert sole(await runner.advance("r1", {}, {})) == first  # the answer was not stored
+        second = sole(await runner.advance("r1", {}, {first: accept("A")}))
+        assert second != first
+        done = await runner.advance("r1", {}, {first: accept("A"), second: accept("B")})
+        assert structured(done)["answers"] == ["A", "B"]
+
+    anyio.run(main)
+
+
+class FlakySaver(InMemorySaver):
+    """Fails one chosen write, as a process that dies in the middle of saving would."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_writes: Callable[[list[tuple[str, Any]]], bool] | None = None
+        self.fail_put_number: int | None = None
+        self.puts = 0
+
+    async def aput_writes(self, config, writes, task_id, task_path=""):
+        if self.fail_writes is not None and self.fail_writes(list(writes)):
+            self.fail_writes = None
+            raise Die("lost while writing")
+        return await super().aput_writes(config, writes, task_id, task_path)
+
+    async def aput(self, config, checkpoint, metadata, new_versions):
+        self.puts += 1
+        if self.puts == self.fail_put_number:
+            raise Die("lost while saving a checkpoint")
+        return await super().aput(config, checkpoint, metadata, new_versions)
+
+
+def test_losing_the_commit_of_the_second_question_keeps_the_first_answer_usable(log):
+    async def main():
+        saver = FlakySaver()
+        runner = GraphRunner(build_two(log, Flags()), saver, name="g")
+        first = sole(await runner.advance("r1", {}, {}))
+        # The node answers its first question, then asks the second. Losing the write that
+        # stores that pause also loses the stored answer, so the first question is just pending.
+        saver.fail_writes = lambda writes: any(channel == "__interrupt__" for channel, _ in writes)
+        with pytest.raises(Die):
+            await runner.advance("r1", {}, {first: accept("A")})
+
+        out = await runner.advance("r1", {}, {first: accept("A")})
+        second = sole(out)
+        assert second != first
+        done = await runner.advance("r1", {}, {first: accept("A"), second: accept("B")})
+        assert structured(done)["answers"] == ["A", "B"]
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("answer_early", [False, True], ids=["settle-first", "answer-live-question"])
+def test_parallel_node_with_a_stored_answer_and_another_still_asking(log, answer_early):
+    class Pair(TypedDict, total=False):
+        out: Annotated[list[str], operator.add]
+
+    flags = Flags()
+    saver = InMemorySaver()
+
+    def b2_is_saved() -> bool:
+        for by_task in saver.writes.values():
+            for _, channel, blob, _ in by_task.values():
+                if channel == "__interrupt__":
+                    for item in saver.serde.loads_typed(blob):
+                        if item.value["request"]["params"]["message"] == "B2":
+                            return True
+        return False
+
+    def first_node(state: Pair) -> Pair:
+        log.add("A")
+        a1 = ask_user(form("A1")).content["name"]
+        if flags.boom:
+            # LangGraph may stop its sibling when a task fails. Wait until B has saved its second
+            # question, so that the state this test builds does not depend on timing.
+            deadline = time.monotonic() + 10
+            while not b2_is_saved() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            raise RuntimeError("boom")
+        a2 = ask_user(form("A2")).content["name"]
+        return {"out": [f"A:{a1}+{a2}"]}
+
+    def second_node(state: Pair) -> Pair:
+        log.add("B")
+        b1 = ask_user(form("B1")).content["name"]
+        b2 = ask_user(form("B2")).content["name"]
+        return {"out": [f"B:{b1}+{b2}"]}
+
+    builder = StateGraph(Pair)
+    builder.add_node("a", first_node)
+    builder.add_node("b", second_node)
+    builder.add_edge(START, "a")
+    builder.add_edge(START, "b")
+    builder.add_edge("a", END)
+    builder.add_edge("b", END)
+
+    def by_message(out: NeedsInput) -> dict[str, str]:
+        return {w["params"]["message"]: k for k, w in out.requests.items()}
+
+    async def main():
+        runner = GraphRunner(builder, saver, name="g")
+        keys = by_message(await runner.advance("r1", {}, {}))
+        assert set(keys) == {"A1", "B1"}
+        answers = {keys["A1"]: accept("a1"), keys["B1"]: accept("b1")}
+
+        # A fails after storing its answer. B stores its answer and asks its second question.
+        flags.boom = True
+        with pytest.raises(RuntimeError, match="boom"):
+            await runner.advance("r1", {}, answers)
+        flags.boom = False
+
+        if answer_early:
+            # B's second question is live, and the caller already answers it while A's stored answer
+            # still hides A's next question. Only B's question may be resumed.
+            config = runner._config(runner._thread_id("r1"))
+            snapshot = await runner._graph.aget_state(config)
+            pending = [i for t in snapshot.tasks for i in t.interrupts]
+            b2 = next(i.id for i in pending if i.value["request"]["params"]["message"] == "B2")
+            out = await runner.advance("r1", {}, {**answers, b2: accept("b2")})
+            (a2,) = ids(out)
+            assert out.requests[a2]["params"]["message"] == "A2"
+            done = await runner.advance("r1", {}, {**answers, b2: accept("b2"), a2: accept("a2")})
+        else:
+            # A's stored answer hides its next question and B asks one nobody answered. The kit
+            # lets A reach its next question so the caller sees every real question at once.
+            out = await runner.advance("r1", {}, answers)
+            later = by_message(out)
+            assert set(later) == {"A2", "B2"}
+            assert not set(later.values()) & set(keys.values())
+
+            done = await runner.advance(
+                "r1", {}, {**answers, later["A2"]: accept("a2"), later["B2"]: accept("b2")}
+            )
+        assert sorted(structured(done)["out"]) == ["A:a1+a2", "B:b1+b2"]
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize("lost_save", [1, 2, 3], ids=["nothing-saved", "input-saved", "first-step-saved"])
+def test_crash_while_saving_an_early_checkpoint_continues_cleanly(log, lost_save):
+    async def main():
+        saver = FlakySaver()
+        saver.fail_put_number = lost_save
+        runner = GraphRunner(build_ask(log), saver, name="g")
+        with pytest.raises(Die):
+            await runner.advance("r1", {}, {})
+        # Whatever was saved, the next call reaches the first question and nothing runs twice.
+        key = sole(await runner.advance("r1", {}, {}))
+        done = await runner.advance("r1", {}, {key: accept("A")})
+        assert structured(done)["trail"] == ["prep", "finish"]
+        assert log.counts()["prep"] == 1
+
+    anyio.run(main)
+
+
+# --- Finished runs and results ------------------------------------------------------------------
+
+
+class Wide(TypedDict):
+    x: int
+    secret: str
+
+
+class Narrow(TypedDict):
+    x: int
+
+
+@dataclass
+class DataState:
+    x: int = 0
+    note: str = ""
+
+
+class ModelState(BaseModel):
+    x: int = 0
+    note: str = ""
+
+
+def build_output_schema() -> StateGraph:
+    def node(state: Wide) -> Wide:
+        return {"x": 1, "secret": "not part of the output"}
+
+    builder = StateGraph(Wide, output_schema=Narrow)
+    builder.add_node("n", node)
+    builder.add_edge(START, "n")
+    builder.add_edge("n", END)
+    return builder
+
+
+def build_dataclass() -> StateGraph:
+    def node(state: DataState) -> dict:
+        return {"x": state.x + 1, "note": "한글"}
+
+    builder = StateGraph(DataState)
+    builder.add_node("n", node)
+    builder.add_edge(START, "n")
+    builder.add_edge("n", END)
+    return builder
+
+
+def build_model() -> StateGraph:
+    def node(state: ModelState) -> dict:
+        return {"x": state.x + 1, "note": "한글"}
+
+    builder = StateGraph(ModelState)
+    builder.add_node("n", node)
+    builder.add_edge(START, "n")
+    builder.add_edge("n", END)
+    return builder
+
+
+@pytest.mark.parametrize("make", [build_output_schema, build_dataclass, build_model])
+def test_fresh_and_recovered_results_are_identical_and_match_ainvoke(tmp_path, make):
+    async def main():
+        config = {"configurable": {"thread_id": "d"}}
+        direct = await make().compile(checkpointer=InMemorySaver()).ainvoke({}, config)
+        expected = to_jsonable_python(direct)
+
+        async with runner_on(tmp_path / "g.db", make()) as runner:
+            fresh = await runner.advance("r1", {}, {})
+        async with runner_on(tmp_path / "g.db", make()) as runner:
+            recovered = await runner.advance("r1", {}, {})
+        assert isinstance(fresh, Completed)
+        assert recovered == fresh
+        assert json.dumps(recovered.result) == json.dumps(fresh.result)
+        assert fresh.result["structuredContent"] == expected
+
+    anyio.run(main)
+
+
+def test_output_schema_hides_state_only_fields(tmp_path):
+    async def main():
+        async with runner_on(tmp_path / "g.db", build_output_schema()) as runner:
+            out = await runner.advance("r1", {}, {})
+        assert structured(out) == {"x": 1}
+
+    anyio.run(main)
+
+
+def test_finished_run_returns_the_saved_result_without_running_anything(tmp_path, log):
+    async def main():
+        async with runner_on(tmp_path / "g.db", build_ask(log)) as runner:
+            key = sole(await runner.advance("r1", {}, {}))
+            done = await runner.advance("r1", {}, {key: accept("A")})
+        counts = log.counts()
+        async with runner_on(tmp_path / "g.db", build_ask(log)) as runner:
+            assert await runner.advance("r1", {}, {}) == done
+        assert log.counts() == counts
+
+    anyio.run(main)
+
+
+class Chat(TypedDict, total=False):
+    messages: Annotated[list[AnyMessage], add_messages]
+    score: float
+
+
+def test_default_result_converts_messages_and_rejects_nan_and_infinity():
+    def build(score: float) -> StateGraph:
+        def node(state: Chat) -> Chat:
+            return {"messages": [HumanMessage("안녕", id="m1")], "score": score}
+
+        return linear(("n", node), state=Chat)
+
+    async def main():
+        runner = GraphRunner(build(1.5), InMemorySaver(), name="g")
+        out = await runner.advance("r1", {"messages": []}, {})
+        message = structured(out)["messages"][0]
+        assert message["type"] == "human"
+        assert message["content"] == "안녕"
+        assert message["id"] == "m1"
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            runner = GraphRunner(build(bad), InMemorySaver(), name="g")
+            with pytest.raises(ValueError):
+                await runner.advance("r1", {"messages": []}, {})
+
+    anyio.run(main)
+
+
+def test_default_result_needs_an_object():
+    async def main():
+        builder = StateGraph(list)  # a graph whose whole state is a list
+        builder.add_node("n", lambda state: ["x"])
+        builder.add_edge(START, "n")
+        builder.add_edge("n", END)
+        runner = GraphRunner(builder, InMemorySaver(), name="g", to_input=lambda args: [])
+        with pytest.raises(TypeError):
+            await runner.advance("r1", {}, {})
+
+    anyio.run(main)
+
+
+def test_custom_to_result_gets_the_ainvoke_output_and_may_omit_result_type():
+    seen: list[Any] = []
+
+    def to_result(output: Any) -> dict:
+        seen.append(output)
+        return {"content": [{"type": "text", "text": "custom"}], "isError": True}
+
+    async def main():
+        runner = GraphRunner(build_output_schema(), InMemorySaver(), name="g", to_result=to_result)
+        first = await runner.advance("r1", {}, {})
+        second = await runner.advance("r1", {}, {})
+        assert first == second == Completed(
+            {"content": [{"type": "text", "text": "custom"}], "isError": True, "resultType": "complete"}
+        )
+        assert seen == [{"x": 1}, {"x": 1}]
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "text",
+        None,
+        [],
+        {},
+        {"content": "text"},
+        {"content": {}},
+        {"resultType": "task", "content": []},
+        {"resultType": "input_required", "content": []},
+    ],
+)
+def test_custom_to_result_must_return_a_complete_result_with_content(bad):
+    async def main():
+        runner = GraphRunner(build_output_schema(), InMemorySaver(), name="g", to_result=lambda output: bad)
+        with pytest.raises(TypeError):
+            await runner.advance("r1", {}, {})
+
+    anyio.run(main)
+
+
+# --- Exceptions and cancellation ---------------------------------------------------------------
+
+
+def test_a_failed_node_propagates_and_a_later_call_retries_only_that_node(tmp_path, log):
+    flags = Flags()
+
+    def build() -> StateGraph:
+        def one(state: Trail) -> Trail:
+            log.add("one")
+            return {"trail": ["one"]}
+
+        def two(state: Trail) -> Trail:
+            log.add("two")
+            if flags.boom:
+                raise RuntimeError("boom")
+            return {"trail": [*state["trail"], "two"]}
+
+        return linear(("one", one), ("two", two), state=Trail)
+
+    async def main():
+        flags.boom = True
+        async with runner_on(tmp_path / "g.db", build()) as runner:
+            with pytest.raises(RuntimeError, match="boom"):
+                await runner.advance("r1", {}, {})
+        flags.boom = False
+        async with runner_on(tmp_path / "g.db", build()) as runner:
+            done = await runner.advance("r1", {}, {})
+        assert structured(done)["trail"] == ["one", "two"]
+        assert log.counts() == {"one": 1, "two": 2}
+
+    anyio.run(main)
+
+
+def test_a_node_that_died_leaves_a_run_that_continues_without_repeating_finished_nodes(log):
+    flags = Flags()
+
+    def build() -> StateGraph:
+        def one(state: Trail) -> Trail:
+            log.add("one")
+            return {"trail": ["one"]}
+
+        def two(state: Trail) -> Trail:
+            log.add("two")
+            if flags.raise_die:
+                raise Die("gone")
+            return {"trail": [*state["trail"], "two"]}
+
+        return linear(("one", one), ("two", two), state=Trail)
+
+    async def main():
+        saver = InMemorySaver()
+        flags.raise_die = True
+        with pytest.raises(Die):
+            await GraphRunner(build(), saver, name="g").advance("r1", {}, {})
+        flags.raise_die = False
+        done = await GraphRunner(build(), saver, name="g").advance("r1", {}, {})
+        assert structured(done)["trail"] == ["one", "two"]
+        assert log.counts() == {"one": 1, "two": 2}
+
+    anyio.run(main)
+
+
+def test_cancellation_propagates_and_the_run_can_continue(tmp_path, log):
+    flags = Flags()
+
+    def build() -> StateGraph:
+        def one(state: Trail) -> Trail:
+            log.add("one")
+            return {"trail": ["one"]}
+
+        async def two(state: Trail) -> Trail:
+            log.add("two")
+            if flags.slow:
+                await asyncio.sleep(30)
+            return {"trail": [*state["trail"], "two"]}
+
+        return linear(("one", one), ("two", two), state=Trail)
+
+    async def main():
+        flags.slow = True
+        async with runner_on(tmp_path / "g.db", build()) as runner:
+            with anyio.move_on_after(1.0) as scope:
+                await runner.advance("r1", {}, {})
+            assert scope.cancelled_caught
+            assert runner._locks == {}  # the lock was released
+
+            flags.slow = False
+            done = await runner.advance("r1", {}, {})
+        assert structured(done)["trail"] == ["one", "two"]
+        assert log.counts()["one"] == 1
+
+    anyio.run(main)
+
+
+def test_cancellation_after_an_answer_was_used_does_not_hand_it_to_the_next_question(tmp_path):
+    flags = Flags()
+
+    def build() -> StateGraph:
+        async def node(state: Trail) -> Trail:
+            first = ask_user(form("first")).content["name"]
+            if flags.slow:
+                await asyncio.sleep(30)
+            second = ask_user(form("second")).content["name"]
+            return {"answers": [first, second]}
+
+        return linear(("node", node), state=Trail)
+
+    async def main():
+        async with runner_on(tmp_path / "g.db", build()) as runner:
+            first = sole(await runner.advance("r1", {}, {}))
+            flags.slow = True
+            with anyio.move_on_after(1.0) as scope:
+                await runner.advance("r1", {}, {first: accept("A")})
+            assert scope.cancelled_caught
+            flags.slow = False
+
+            second = sole(await runner.advance("r1", {}, {first: accept("A")}))
+            assert second != first
+            done = await runner.advance("r1", {}, {first: accept("A"), second: accept("B")})
+        assert structured(done)["answers"] == ["A", "B"]
+
+    anyio.run(main)
+
+
+# --- Interrupts the kit cannot use --------------------------------------------------------------
+
+SECRET = "payload-with-a-secret-value"
+
+
+def test_a_raw_interrupt_raises_unsupported_without_the_payload():
+    def node(state: dict) -> dict:
+        interrupt({"password": SECRET})
+        return {}
+
+    async def main():
+        runner = GraphRunner(linear(("n", node)), InMemorySaver(), name="g")
+        with pytest.raises(UnsupportedInterrupt) as caught:
+            await runner.advance("r1", {}, {})
+        assert SECRET not in str(caught.value) and SECRET not in repr(caught.value)
+        assert isinstance(caught.value, RuntimeError)
+        # Still unsupported on the next call, and never an answered question.
+        with pytest.raises(UnsupportedInterrupt):
+            await runner.advance("r1", {}, {})
+
+    anyio.run(main)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {graph_module._MARKER: 1, "request": {"method": "elicitation/create", "params": {"mode": "x"}}},
+        {graph_module._MARKER: 2, "request": form().to_wire()},
+        {graph_module._MARKER: 1, "request": form().to_wire(), "extra": SECRET},
+        {"request": form().to_wire()},
+        form().to_wire(),
+        SECRET,
+    ],
+)
+def test_interrupt_payloads_that_do_not_parse_raise_unsupported(payload):
+    def node(state: dict) -> dict:
+        interrupt(payload)
+        return {}
+
+    async def main():
+        runner = GraphRunner(linear(("n", node)), InMemorySaver(), name="g")
+        with pytest.raises(UnsupportedInterrupt) as caught:
+            await runner.advance("r1", {}, {})
+        assert SECRET not in str(caught.value)
+
+    anyio.run(main)
+
+
+def test_one_foreign_interrupt_among_kit_questions_raises_instead_of_returning_some():
+    class S(TypedDict, total=False):
+        out: Annotated[list[str], operator.add]
+
+    def kit(state: S) -> S:
+        return {"out": [ask_user(form("kit")).content["name"]]}
+
+    def foreign(state: S) -> S:
+        return {"out": [interrupt(SECRET)]}
+
+    builder = StateGraph(S)
+    builder.add_node("kit", kit)
+    builder.add_node("foreign", foreign)
+    builder.add_edge(START, "kit")
+    builder.add_edge(START, "foreign")
+    builder.add_edge("kit", END)
+    builder.add_edge("foreign", END)
+
+    async def main():
+        runner = GraphRunner(builder, InMemorySaver(), name="g")
+        with pytest.raises(UnsupportedInterrupt) as caught:
+            await runner.advance("r1", {}, {})
+        assert SECRET not in str(caught.value)
+
+    anyio.run(main)
+
+
+def test_a_pause_without_any_question_is_unsupported():
+    """Static breakpoints are not used. If a graph still stops that way, say so instead of hanging."""
+
+    async def main():
+        runner = GraphRunner(linear(("a", lambda s: {}), ("b", lambda s: {})), InMemorySaver(), name="g")
+        runner._graph = linear(("a", lambda s: {}), ("b", lambda s: {})).compile(
+            checkpointer=runner._checkpointer, interrupt_before=["b"]
+        )
+        with pytest.raises(UnsupportedInterrupt):
+            await runner.advance("r1", {}, {})
+
+    anyio.run(main)
+
+
+def build_subgraph_question(call: bool) -> StateGraph:
+    def inner(state: dict) -> dict:
+        return {"got": ask_user(form("from a subgraph")).to_json()}
+
+    sub = StateGraph(Free)
+    sub.add_node("inner", inner)
+    sub.add_edge(START, "inner")
+    sub.add_edge("inner", END)
+    compiled = sub.compile()
+
+    def calls_it(state: dict) -> dict:
+        return compiled.invoke({})
+
+    return linear(("sub", calls_it if call else compiled))
+
+
+@pytest.mark.parametrize("call", [False, True], ids=["as-node", "called-in-node"])
+def test_questions_from_subgraphs_raise_unsupported_and_never_hang(tmp_path, call):
+    async def main():
+        async with runner_on(tmp_path / "g.db", build_subgraph_question(call)) as runner:
+            with anyio.fail_after(20):
+                with pytest.raises(UnsupportedInterrupt):
+                    await runner.advance("r1", {}, {})
+                with pytest.raises(UnsupportedInterrupt):
+                    await runner.advance("r1", {}, {"anything": accept("x")})
+
+    anyio.run(main)
+
+
+# --- Identity, compile, durability ---------------------------------------------------------------
+
+
+def test_runs_with_the_same_run_id_and_a_shared_saver_do_not_share_state(log):
+    async def main():
+        saver = InMemorySaver()
+        # Naive "name:run_id" keys would collide for these two pairs.
+        one = GraphRunner(build_ask(log), saver, name="a:b")
+        two = GraphRunner(build_ask(log), saver, name="a")
+        assert one._thread_id("c") != two._thread_id("b:c")
+        assert one._thread_id("c") != GraphRunner(build_ask(log), saver, name="x")._thread_id("c")
+
+        key_one = sole(await one.advance("c", {}, {}))
+        key_two = sole(await two.advance("b:c", {}, {}))
+        assert key_one != key_two
+        # Answering the first graph's question does not finish or touch the second graph.
+        assert isinstance(await one.advance("c", {}, {key_one: accept("A")}), Completed)
+        assert sole(await two.advance("b:c", {}, {key_one: accept("A")})) == key_two
+        # The same graph name with another run id is another run, too.
+        assert sole(await one.advance("other", {}, {})) not in {key_one, key_two}
+
+    anyio.run(main)
+
+
+def test_graph_is_compiled_once_with_the_checkpointer_and_no_breakpoints(log):
+    builder = build_ask(log)
+    calls: list[dict[str, Any]] = []
+    original = builder.compile
+
+    def spy(*args: Any, **kwargs: Any):
+        calls.append({"args": args, **kwargs})
+        return original(*args, **kwargs)
+
+    builder.compile = spy  # type: ignore[method-assign]
+
+    async def main():
+        saver = InMemorySaver()
+        runner = GraphRunner(builder, saver, name="g")
+        assert calls == [{"args": (), "checkpointer": saver}]
+        key = sole(await runner.advance("r1", {}, {}))
+        await runner.advance("r1", {}, {key: accept("A")})
+        await runner.advance("r1", {}, {})
+        assert len(calls) == 1
+        assert runner._graph.checkpointer is saver
+        assert not runner._graph.interrupt_before_nodes and not runner._graph.interrupt_after_nodes
+
+    anyio.run(main)
+
+
+def test_every_run_uses_sync_durability(log, monkeypatch):
+    async def main():
+        runner = GraphRunner(build_two(log, Flags()), InMemorySaver(), name="g")
+        seen: list[tuple[Any, Any]] = []
+        original = runner._graph.ainvoke
+
+        async def spy(graph_input, config=None, **kwargs):
+            seen.append((type(graph_input).__name__, kwargs.get("durability")))
+            return await original(graph_input, config, **kwargs)
+
+        monkeypatch.setattr(runner._graph, "ainvoke", spy)
+        first = sole(await runner.advance("r1", {}, {}))
+        second = sole(await runner.advance("r1", {}, {first: accept("A")}))
+        await runner.advance("r1", {}, {first: accept("A"), second: accept("B")})
+        assert [kind for kind, _ in seen] == ["dict", "Command", "Command"]
+        assert {d for _, d in seen} == {"sync"}
+
+    anyio.run(main)
+
+
+def test_langgraph_names_the_kit_relies_on_have_not_changed():
+    from langgraph._internal._constants import NULL_TASK_ID, RESUME
+
+    assert graph_module._RESUME == RESUME
+    assert graph_module._NULL_TASK_ID == NULL_TASK_ID
+
+
+# --- Locking ------------------------------------------------------------------------------------
+
+
+def test_concurrent_calls_for_one_run_do_not_overlap_and_other_runs_are_not_blocked():
+    state = {"active": 0, "max": 0, "runs": 0}
+
+    class S(TypedDict, total=False):
+        answer: str
+
+    async def node(s: S) -> S:
+        state["runs"] += 1
+        state["active"] += 1
+        state["max"] = max(state["max"], state["active"])
+        try:
+            await asyncio.sleep(0.2)
+            answer = ask_user(form()).content["name"]
+        finally:
+            state["active"] -= 1
+        return {"answer": answer}
+
+    builder = StateGraph(S)
+    builder.add_node("n", node)
+    builder.add_edge(START, "n")
+    builder.add_edge("n", END)
+
+    async def main():
+        runner = GraphRunner(builder, InMemorySaver(), name="g")
+        key = sole(await runner.advance("same", {}, {}))
+        assert state["runs"] == 1
+
+        results: list[Any] = []
+
+        async def call(answers: dict) -> None:
+            results.append(await runner.advance("same", {}, answers))
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(call, {key: accept("A")})
+            group.start_soon(call, {key: accept("A")})
+        assert state["max"] == 1
+        # The second call waited, then found the finished run. The node ran once more, not twice.
+        assert state["runs"] == 2
+        assert results[0] == results[1]
+        assert runner._locks == {}  # nothing is kept for finished calls
+
+        # Different runs are independent and may run at the same time.
+        state["max"] = 0
+        async with anyio.create_task_group() as group:
+            group.start_soon(runner.advance, "one", {}, {})
+            group.start_soon(runner.advance, "two", {}, {})
+        assert state["max"] == 2
+        assert runner._locks == {}
+
+    anyio.run(main)
+
+
+def test_one_runner_can_be_used_from_several_event_loops_one_after_another():
+    state = {"active": 0, "max": 0}
+
+    class S(TypedDict, total=False):
+        done: bool
+
+    async def node(s: S) -> S:
+        state["active"] += 1
+        state["max"] = max(state["max"], state["active"])
+        await asyncio.sleep(0.05)
+        state["active"] -= 1
+        return {"done": True}
+
+    builder = StateGraph(S)
+    builder.add_node("n", node)
+    builder.add_edge(START, "n")
+    builder.add_edge("n", END)
+    runner = GraphRunner(builder, InMemorySaver(), name="g")
+
+    async def contend(run_id: str) -> None:
+        # Both calls overlap, so the second one waits on the lock.
+        async with anyio.create_task_group() as group:
+            group.start_soon(runner.advance, run_id, {}, {})
+            group.start_soon(runner.advance, run_id, {}, {})
+
+    anyio.run(contend, "r1")
+    anyio.run(contend, "r1")  # same run, new loop: no "bound to a different event loop" error
+    anyio.run(contend, "r2")
+    assert state["max"] == 1
+    assert runner._locks == {}
+
+
+# --- delete ----------------------------------------------------------------------------------
+
+
+def rows(db: Path, table: str, thread_id: str, extra: str = "") -> int:
+    with sqlite3.connect(db) as conn:
+        query = f"SELECT count(*) FROM {table} WHERE thread_id = ? {extra}"  # noqa: S608
+        return conn.execute(query, (thread_id,)).fetchone()[0]
+
+
+def test_delete_removes_checkpoints_namespaces_and_pending_writes(tmp_path, log):
+    db = tmp_path / "g.db"
+
+    async def main():
+        async with runner_on(db, build_subgraph_question(False)) as runner:
+            with pytest.raises(UnsupportedInterrupt):
+                await runner.advance("r1", {}, {})
+            thread = runner._thread_id("r1")
+            # A second run on the same file must survive the delete.
+            other = runner._thread_id("keep")
+            with pytest.raises(UnsupportedInterrupt):
+                await runner.advance("keep", {}, {})
+
+            assert rows(db, "checkpoints", thread, "AND checkpoint_ns != ''") > 0
+            assert rows(db, "writes", thread) > 0
+
+            await runner.delete("r1")
+            assert rows(db, "checkpoints", thread) == 0
+            assert rows(db, "writes", thread) == 0
+            assert rows(db, "checkpoints", other) > 0
+            assert rows(db, "writes", other) > 0
+
+    anyio.run(main)
+
+
+def test_delete_of_a_missing_run_does_nothing_and_a_deleted_run_starts_again(tmp_path, log):
+    async def main():
+        async with runner_on(tmp_path / "g.db", build_ask(log)) as runner:
+            await runner.delete("never-existed")
+            key = sole(await runner.advance("r1", {}, {}))
+            await runner.delete("r1")
+            await runner.delete("r1")  # twice is fine
+            again = await runner.advance("r1", {}, {key: accept("A")})  # the old answer means nothing
+            assert isinstance(again, NeedsInput)  # started from scratch, so it asks again
+            assert log.counts() == {"prep": 2, "ask": 2}
+
+    anyio.run(main)
+
+
+def test_delete_works_for_the_in_memory_saver_too(log):
+    async def main():
+        saver = InMemorySaver()
+        runner = GraphRunner(build_ask(log), saver, name="g")
+        await runner.advance("r1", {}, {})
+        thread = runner._thread_id("r1")
+        assert thread in saver.storage
+        await runner.delete("r1")
+        assert thread not in saver.storage
+        assert not [key for key in saver.writes if key[0] == thread]
+
+    anyio.run(main)
+
+
+# --- A real process that dies ------------------------------------------------------------------
+
+CHILD = textwrap.dedent(
+    """
+    import asyncio, json, os, sys
+    from typing import TypedDict
+
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+    from langgraph.graph import END, START, StateGraph
+
+    from mcp_extensions_kit.contracts import Completed
+    from mcp_extensions_kit.elicitation import FormRequest
+    from mcp_extensions_kit.graph import GraphRunner, ask_user
+
+    db, counter, mode, answers = sys.argv[1], sys.argv[2], sys.argv[3], json.loads(sys.argv[4])
+    crash = os.environ.get("CRASH") == "1"
+
+
+    def bump(label):
+        fd = os.open(counter, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+        os.write(fd, (label + "\\n").encode())
+        os.fsync(fd)
+        os.close(fd)
+
+
+    class S(TypedDict, total=False):
+        trail: list
+        answers: list
+
+
+    def form(message):
+        schema = {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+        return FormRequest(message, schema)
+
+
+    def first(state):
+        bump("first")
+        return {"trail": ["first"]}
+
+
+    def second(state):
+        bump("second")
+        if mode == "plain" and crash:
+            os._exit(7)  # dies after `first` was saved
+        return {"trail": state["trail"] + ["second"]}
+
+
+    def asking(state):
+        bump("asking")
+        a = ask_user(form("one")).content["name"]
+        bump("answered-one")
+        if mode == "after_answer" and crash:
+            os._exit(7)  # dies after the answer was used and before the next question
+        b = ask_user(form("two")).content["name"]
+        return {"answers": [a, b]}
+
+
+    def third(state):
+        bump("third")
+        return {"trail": state["trail"] + ["third"]}
+
+
+    builder = StateGraph(S)
+    builder.add_node("first", first)
+    builder.add_node("second", second if mode == "plain" else asking)
+    builder.add_node("third", third)
+    builder.add_edge(START, "first")
+    builder.add_edge("first", "second")
+    builder.add_edge("second", "third")
+    builder.add_edge("third", END)
+
+
+    async def main():
+        async with AsyncSqliteSaver.from_conn_string(db) as saver:
+            runner = GraphRunner(builder, saver, name="child")
+            out = await runner.advance("run-1", {}, answers)
+        if isinstance(out, Completed):
+            print(json.dumps({"kind": "done", "result": out.result}))
+        else:
+            print(json.dumps({"kind": "needs", "requests": out.requests}))
+
+
+    asyncio.run(main())
+    """
+)
+
+
+def run_child(tmp_path: Path, mode: str, answers: dict, *, crash: bool) -> subprocess.CompletedProcess:
+    script = tmp_path / "child.py"
+    script.write_text(CHILD)
+    env = {**os.environ, "CRASH": "1" if crash else "0"}
+    return subprocess.run(
+        [sys.executable, str(script), str(tmp_path / "child.db"), str(tmp_path / "child.log"), mode,
+         json.dumps(answers)],
+        capture_output=True, text=True, timeout=120, env=env, cwd=tmp_path,
+    )  # fmt: skip
+
+
+def child_counts(tmp_path: Path) -> Counter[str]:
+    return Counter((tmp_path / "child.log").read_text().split())
+
+
+def reply(process: subprocess.CompletedProcess) -> dict:
+    assert process.returncode == 0, process.stderr
+    return json.loads(process.stdout.strip().splitlines()[-1])
+
+
+def same_shape() -> StateGraph:
+    # Only the state schema matters for reading a finished run.
+    return linear(("first", lambda s: {}), state=Trail_)
+
+
+class Trail_(TypedDict, total=False):
+    trail: list
+    answers: list
+
+
+def test_a_killed_process_does_not_rerun_nodes_that_finished(tmp_path):
+    died = run_child(tmp_path, "plain", {}, crash=True)
+    assert died.returncode == 7
+    assert child_counts(tmp_path) == {"first": 1, "second": 1}
+
+    # A new process continues the same run.
+    done = reply(run_child(tmp_path, "plain", {}, crash=False))
+    assert done["kind"] == "done"
+    assert done["result"]["structuredContent"] == {"trail": ["first", "second", "third"]}
+    assert child_counts(tmp_path) == {"first": 1, "second": 2, "third": 1}
+
+    # And a runner in this process reads the finished run without running anything.
+    async def main():
+        async with runner_on(tmp_path / "child.db", same_shape(), name="child") as runner:
+            return await runner.advance("run-1", {}, {})
+
+    again = anyio.run(main)
+    assert again == Completed(done["result"])
+    assert child_counts(tmp_path) == {"first": 1, "second": 2, "third": 1}
+
+
+def test_a_process_killed_right_after_an_answer_is_used_keeps_that_answer_for_its_question(tmp_path):
+    paused = reply(run_child(tmp_path, "after_answer", {}, crash=False))
+    assert paused["kind"] == "needs"
+    (first_key,) = paused["requests"]
+    answers = {first_key: accept("A")}
+
+    died = run_child(tmp_path, "after_answer", answers, crash=True)
+    assert died.returncode == 7
+
+    # The same answers again, from a new process. The first answer belongs to the first question.
+    out = reply(run_child(tmp_path, "after_answer", answers, crash=False))
+    assert out["kind"] == "needs"
+    (second_key,) = out["requests"]
+    assert second_key != first_key
+    assert out["requests"][second_key]["params"]["message"] == "two"
+
+    done = reply(run_child(tmp_path, "after_answer", {**answers, second_key: accept("B")}, crash=False))
+    assert done["kind"] == "done"
+    assert done["result"]["structuredContent"]["answers"] == ["A", "B"]
+    assert child_counts(tmp_path)["first"] == 1
+    assert child_counts(tmp_path)["third"] == 1
