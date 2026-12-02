@@ -8,8 +8,6 @@ import sys
 import time
 from pathlib import Path
 
-import httpx
-
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
@@ -18,7 +16,6 @@ def test_agent_client_accepts_and_declines(tmp_path):
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     env = dict(os.environ, DEMO_PORT=str(port), TMPDIR=str(tmp_path))
-    endpoint = f"http://127.0.0.1:{port}/mcp"
     with (tmp_path / "server.log").open("wb") as log:
         server = subprocess.Popen(
             [sys.executable, str(EXAMPLES / "demo_server.py")],
@@ -28,15 +25,14 @@ def test_agent_client_accepts_and_declines(tmp_path):
         )
         try:
             deadline = time.monotonic() + 15
-            with httpx.Client(timeout=0.5, trust_env=False) as http:
-                while time.monotonic() < deadline and server.poll() is None:
-                    try:
-                        http.get(endpoint)
+            while time.monotonic() < deadline and server.poll() is None:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.5):
                         break
-                    except httpx.TransportError:
-                        time.sleep(0.1)
-                else:
-                    raise AssertionError("demo server did not start")
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise AssertionError(f"demo server did not start (exit code: {server.poll()})")
             for decision, expected in (("approve", True), ("decline", False)):
                 result = subprocess.run(
                     [sys.executable, str(EXAMPLES / "agent_client.py"), "MCP", "--decision", decision],
