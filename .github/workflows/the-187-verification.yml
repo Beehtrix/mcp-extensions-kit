@@ -15,5 +15,31 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           python-version: '3.13'
+      - name: Run both README constructors in fresh directories
+        run: |
+          uv run --locked python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+
+          from starlette.applications import Starlette
+
+          root = Path.cwd()
+          for filename in ("README.md", "README.ko.md"):
+              contents = (root / filename).read_text(encoding="utf-8")
+              blocks = re.findall(r"```python\n(.*?)```", contents, re.S)
+              example = next(block for block in blocks if "server = ExtensionServer(" in block)
+              with TemporaryDirectory() as fresh:
+                  os.chdir(fresh)
+                  try:
+                      assert not Path("skills").exists()
+                      scope = {}
+                      exec(compile(example, filename, "exec"), scope)
+                      assert isinstance(scope["server"].asgi_app(), Starlette)
+                      print(f"{filename}: fresh-directory Starlette application created")
+                  finally:
+                      os.chdir(root)
+          PY
       - run: uv run --locked pytest
       - run: uv run --locked ruff check .
