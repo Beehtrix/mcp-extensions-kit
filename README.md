@@ -173,6 +173,9 @@ Before you first add `graph_version` or deploy an incompatible change, finish or
 ### 4. Receive and return files (File Uploads)
 
 ```python
+import csv
+from io import StringIO
+
 from mcp_extensions_kit import FileSpec, OutputFile
 
 
@@ -184,10 +187,22 @@ from mcp_extensions_kit import FileSpec, OutputFile
 )
 async def summarize_csv(call: ToolCall) -> ToolOutput:
     data = call.files["file"].data          # contents whose size and hash have been checked
-    rows = len(data.splitlines()) - 1
+    source = StringIO(data.decode("utf-8", "replace"), newline="")
+    previous_limit = csv.field_size_limit()
+    csv.field_size_limit(max(previous_limit, len(data)))
+    try:
+        records = csv.reader(source)
+        next(records, None)  # Skip the header if present.
+        rows = sum(1 for _ in records)
+    finally:
+        csv.field_size_limit(previous_limit)
     summary = OutputFile("summary.csv", "text/csv", f"rows,{rows}\n".encode())
     return ToolOutput(f"{rows} rows.", files=[summary])
 ```
+
+The count excludes the header and treats a quoted field with embedded line breaks as part of one record.
+The example temporarily raises the CSV field size limit when the upload exceeds it.
+The limit is shared across threads, so coordinate access if other threads parse CSV.
 
 The first call returns an upload URL and doesn't run the tool. The client uploads the file and sends the same request again. The library checks the stored file's size and SHA-256 hash, then runs the tool once. Clients download returned files from separate URLs.
 

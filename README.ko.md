@@ -173,6 +173,9 @@ Tasks를 지원하는 클라이언트는 `taskId`를 바로 받습니다. 진행
 ### 4. 파일 받고 돌려주기 (File Uploads)
 
 ```python
+import csv
+from io import StringIO
+
 from mcp_extensions_kit import FileSpec, OutputFile
 
 
@@ -184,10 +187,22 @@ from mcp_extensions_kit import FileSpec, OutputFile
 )
 async def summarize_csv(call: ToolCall) -> ToolOutput:
     data = call.files["file"].data          # 크기와 해시를 확인한 파일 내용
-    rows = len(data.splitlines()) - 1
+    source = StringIO(data.decode("utf-8", "replace"), newline="")
+    previous_limit = csv.field_size_limit()
+    csv.field_size_limit(max(previous_limit, len(data)))
+    try:
+        records = csv.reader(source)
+        next(records, None)  # Skip the header if present.
+        rows = sum(1 for _ in records)
+    finally:
+        csv.field_size_limit(previous_limit)
     summary = OutputFile("summary.csv", "text/csv", f"rows,{rows}\n".encode())
     return ToolOutput(f"{rows} rows.", files=[summary])
 ```
+
+헤더는 행 수에서 빼고, 따옴표로 감싼 필드 안의 줄바꿈은 같은 레코드에 포함합니다.
+업로드 크기가 CSV 필드 크기 제한보다 크면 예제는 파싱하는 동안 제한을 높입니다.
+이 제한은 스레드 간에 공유되므로 다른 스레드에서도 CSV를 파싱한다면 접근을 조율해야 합니다.
 
 첫 호출은 도구를 실행하지 않고 업로드 주소를 반환합니다. 클라이언트는 파일을 올린 뒤 같은 요청을 다시 보냅니다. 라이브러리는 저장된 파일의 크기와 SHA-256을 확인하고 도구를 한 번 실행합니다. 도구가 반환한 파일은 별도 주소에서 받습니다.
 
