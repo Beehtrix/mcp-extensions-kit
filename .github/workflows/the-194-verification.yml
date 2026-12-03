@@ -12,8 +12,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
         with:
           python-version: '3.13'
       - run: uv run --locked pytest
       - run: uv run --locked ruff check .
+      - name: Verify that the regression test fails with the original server
+        shell: bash
+        run: |
+          git show 3f2b422c3b57ced3153d443a3b4f8e3d94c6e3a6:src/mcp_extensions_kit/server.py > src/mcp_extensions_kit/server.py
+          set +e
+          uv run --locked pytest tests/test_server.py::test_explicit_empty_storage_is_used_at_startup 2>&1 | tee "$RUNNER_TEMP/regression.log"
+          result=${PIPESTATUS[0]}
+          set -e
+          test "$result" -eq 1
+          grep -F 'assert 0 == 1' "$RUNNER_TEMP/regression.log"
