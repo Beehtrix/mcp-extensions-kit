@@ -1,0 +1,4 @@
+{
+  "A-01": {"sector": "manufacturing", "source_id": "S-01", "role": "buyer"},
+  "A-02": {"sector": "logistics", "source_id": "S-02", "role": "ops"}
+}
