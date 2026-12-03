@@ -1,0 +1,41 @@
+name: THE-153 Inspector loopback
+on:
+  push:
+    branches: [inkling/the-153-inspector-verify]
+permissions:
+  contents: read
+jobs:
+  inspector:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - run: uv sync --locked
+      - name: Probe the demo with Inspector 2.17.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          uv run --locked python examples/demo_server.py > "$RUNNER_TEMP/inspector-demo.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..80}; do
+            if curl --silent --output /dev/null http://127.0.0.1:8765/mcp; then break; fi
+            if ! kill -0 "$server_pid" 2>/dev/null; then exit 1; fi
+            sleep 0.25
+          done
+          inspector() {
+            npx --yes @modelcontextprotocol/inspector@2.17.0 --cli --server-url http://127.0.0.1:8765/mcp --transport http --stored-auth-only --format json "$@"
+          }
+          inspector --method initialize | jq -e '.result.protocolVersion // .protocolVersion'
+          inspector --method tools/list | jq -e '.result.tools | map(.name) | index("plan_article")'
+          inspector --method skills/list | jq -e '(.result // .) | has("skills")'
