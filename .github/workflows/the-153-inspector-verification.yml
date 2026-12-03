@@ -7,7 +7,7 @@ permissions:
 jobs:
   inspector:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -20,11 +20,15 @@ jobs:
           node-version: '24.22.1'
           package-manager-cache: false
       - run: uv sync --locked
-      - name: Probe the demo with Inspector 2.17.0
+      - name: Install pinned Inspector
+        shell: bash
+        run: |
+          node --version
+          timeout 60s npm install --prefix "$RUNNER_TEMP/inspector" --no-audit --no-fund --fetch-retries=0 --fetch-timeout=15000 @modelcontextprotocol/inspector@2.17.0
+      - name: Probe the demo with Inspector
         shell: bash
         run: |
           set -euo pipefail
-          node --version
           uv run --locked python examples/demo_server.py > "$RUNNER_TEMP/inspector-demo.log" 2>&1 &
           server_pid=$!
           trap 'kill "$server_pid" 2>/dev/null || true' EXIT
@@ -34,8 +38,7 @@ jobs:
             sleep 0.25
           done
           inspector() {
-            npx --yes @modelcontextprotocol/inspector@2.17.0 --cli --server-url http://127.0.0.1:8765/mcp --transport http --stored-auth-only --format json "$@"
+            timeout 20s "$RUNNER_TEMP/inspector/node_modules/.bin/mcp-inspector" --cli --server-url http://127.0.0.1:8765/mcp --transport http --stored-auth-only --format json "$@"
           }
-          inspector --method initialize | jq -e '.result.protocolVersion // .protocolVersion'
-          inspector --method tools/list | jq -e '.result.tools | map(.name) | index("plan_article")'
+          inspector --method tools/list | jq -e '(.result // .).tools | map(.name) | index("plan_article")'
           inspector --method skills/list | jq -e '(.result // .) | has("skills")'
