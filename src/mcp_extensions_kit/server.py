@@ -1300,4 +1300,3 @@ class _Flow:
             copy.deepcopy(answers),
             (pending["key"], pending["wire"], pending["digest"]),
         )
-
