@@ -231,6 +231,19 @@ async def test_existing_database_with_wide_permissions_is_tightened(db_path, clo
     assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX record locks")
+@anyio_test
+async def test_opening_a_second_store_keeps_the_first_connections_file_lock(
+    db_path, clock, lock_seen_from_another_process
+):
+    # POSIX record locks belong to the process: closing any descriptor of the file drops them all.
+    async with open_store(db_path, clock) as one, open_store(db_path, clock) as two:
+        await one.consume_once("a", T0 + 60)  # opens the first connection
+        assert lock_seen_from_another_process(db_path) == "locked"
+        await two.is_consumed("b")  # first use of the second store opens its connection
+        assert lock_seen_from_another_process(db_path) == "locked"
+
+
 @anyio_test
 async def test_connection_settings(db_path, clock):
     async with open_store(db_path, clock) as store:
