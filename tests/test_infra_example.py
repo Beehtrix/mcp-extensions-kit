@@ -155,10 +155,17 @@ async def _explicit_followup(*_):
 
 
 @contextmanager
-def _running_server(data_dir, key, port):
+def _running_server(data_dir, key, port, *, compare=False):
     env = {**os.environ, "INFRA_DATA_DIR": str(data_dir), "INFRA_KEY": key, "INFRA_PORT": str(port)}
+    command = [sys.executable, "-m", "examples.infra.server"]
+    if compare:
+        command = [
+            sys.executable,
+            "-c",
+            "import runpy; runpy.run_path('tests/test_infra_example.py')['_comparison_server']()",
+        ]
     child = subprocess.Popen(
-        [sys.executable, "-m", "examples.infra.server"],
+        command,
         cwd=ROOT,
         env=env,
         stdout=subprocess.DEVNULL,
@@ -376,5 +383,96 @@ def test_infra_sdk_loopback(tmp_path, case):
                         task = await _status(client, task_id, "completed")
                         receipt = await _check_receipt(client, http, task["result"])
                         _assert_ledger(tmp_path, plan_id, receipt)
+
+    anyio.run(exercise)
+
+
+def _comparison_server():
+    import uvicorn
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.tools import tool
+    from langgraph.graph import END, START, MessagesState, StateGraph
+
+    from examples.infra.server import create_server
+    from mcp_extensions_kit import FormRequest, ask_user
+
+    class ComparisonState(MessagesState):
+        observation: dict
+
+    port = int(os.environ["INFRA_PORT"])
+    server = create_server(
+        keys=[bytes.fromhex(os.environ["INFRA_KEY"])],
+        data_dir=Path(os.environ["INFRA_DATA_DIR"]),
+        port=port,
+    )
+
+    def register(name, *, inside):
+        reads = 0
+        seen = []
+        schema = {"type": "object", "properties": {"approved": {"type": "boolean"}}, "required": ["approved"]}
+        question = FormRequest("Review the mock service cost?", schema)
+
+        @tool
+        def read_cost() -> str:
+            """Read the fixed monthly cost for the mock service."""
+            nonlocal reads
+            reads += 1
+            if inside:
+                ask_user(question)
+            return "12 credits"
+
+        def review(state: ComparisonState) -> dict:
+            seen.append([[type(message).__name__, message.content] for message in state["messages"]])
+            cost = read_cost.invoke({})
+            if not inside:
+                ask_user(question)
+            return {"messages": [AIMessage(content=cost)], "observation": {"reads": reads, "seen": seen}}
+
+        graph = StateGraph(ComparisonState)
+        graph.add_edge(START, "review")
+        graph.add_node("review", review)
+        graph.add_edge("review", END)
+        server.graph_tool(
+            name,
+            graph,
+            description="Compare question replay and read-only tool calls.",
+            input_schema={"type": "object"},
+            task=True,
+            graph_version="comparison-v1",
+            to_input=lambda _: {"messages": [HumanMessage(content="Compare the mock cost.")]},
+            to_result=lambda state: {
+                "content": [{"type": "text", "text": state["messages"][-1].text}],
+                "structuredContent": {**state["observation"], "message_count": len(state["messages"])},
+            },
+        )
+
+    register("question_after_tool", inside=False)
+    register("question_inside_tool", inside=True)
+    uvicorn.run(server.asgi_app(), host="127.0.0.1", port=port, access_log=False)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="The kit uses POSIX subprocess and file-locking APIs")
+def test_infra_question_replay_inside_and_after_read_only_tool(tmp_path):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    key = secrets.token_hex(32)
+
+    async def exercise():
+        with _running_server(tmp_path, key, port, compare=True) as child:
+            async with _client(port, child) as client:
+                for name in ("question_after_tool", "question_inside_tool"):
+                    task = await client.call_tool(name, {}, allow_claimed=True)
+                    assert isinstance(task, TaskStarted)
+                    question_key, message = await _question(client, task.task_id)
+                    assert message == "Review the mock service cost?"
+                    await _answer(client, task.task_id, question_key, "accept", {"approved": True})
+                    task = await _status(client, task.task_id, "completed")
+                    assert task["result"]["content"] == [{"type": "text", "text": "12 credits"}]
+                    assert task["result"]["structuredContent"] == {
+                        "reads": 2,
+                        "seen": [[["HumanMessage", "Compare the mock cost."]]] * 2,
+                        "message_count": 2,
+                    }
 
     anyio.run(exercise)
