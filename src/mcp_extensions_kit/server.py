@@ -164,7 +164,10 @@ class ToolCall:
         self._consume = once
 
     def ask(self, key: str, request: FormRequest | UrlRequest) -> ElicitAnswer:
-        """The stored answer for `key`, or pause the tool and ask the user (the tool then runs again)."""
+        """The stored answer for `key`, or pause the tool and ask the user (the tool then runs again).
+
+        Not available in a file tool (one registered with `files=`): it raises RuntimeError there.
+        """
         run = self._run
         if run.ended:
             raise RuntimeError("ask() was called after the tool run ended")
@@ -191,7 +194,10 @@ class ToolCall:
         raise _Pause
 
     async def once(self) -> None:
-        """Make the flow usable once. Call it after the last ask() and just before the side effect."""
+        """Make the flow usable once. Call it after the last ask() and just before the side effect.
+
+        Not available in a file tool (one registered with `files=`): it raises RuntimeError there.
+        """
         run = self._run
         if run.ended:
             raise RuntimeError("once() was called after the tool run ended")
@@ -536,7 +542,12 @@ class ExtensionServer:
         files: Mapping[str, FileSpec] | None = None,
         annotations: Any = None,
     ):
-        """Register an async function `f(call: ToolCall) -> ToolOutput | str`."""
+        """Register an async function `f(call: ToolCall) -> ToolOutput | str`.
+
+        With `files=`, this is a file tool: its handler cannot use `call.ask()` or `call.once()`.
+        Registration still succeeds, but each such call raises RuntimeError and the client
+        gets only the generic tool error.
+        """
         self._check_new(name)
         schema = copy.deepcopy(input_schema) if isinstance(input_schema, dict) else input_schema
         specs: dict[str, FileSpec] = {}
