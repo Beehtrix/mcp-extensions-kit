@@ -74,6 +74,7 @@ from .contracts import (
     FileStorage,
     NeedsInput,
     canonical_json,
+    check_call_tool_result,
     digest,
     graph_version_error,
     invalid_params,
@@ -1047,7 +1048,7 @@ class ExtensionServer:
         if result.get("resultType") not in ("complete", None):
             return result  # input_required and upload_required are built by this module and files.py
         try:
-            types.CallToolResult.model_validate(result, by_name=False)
+            check_call_tool_result(result)
             return _json_safe(result)
         except Exception as exc:
             return self._failed(name, exc)
