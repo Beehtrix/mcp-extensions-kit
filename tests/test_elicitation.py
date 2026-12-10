@@ -530,6 +530,10 @@ def test_answer_is_a_deep_copy():
         "https://example.com:8443",
         "https://example.com:/report",
         "https://[2001:db8::1]:8443/report",
+        "https://[::1]/report",
+        "https://[2001:db8::1]:8080/x",
+        "https://[v1.x]/report",
+        "https://[vF.foo:bar]/report",
         "https://reporter:team@example.com/report",
         "https://example.com/report:current?q=section:one#page:two",
     ],
@@ -544,6 +548,24 @@ def test_form_uri_accepts_valid_uris(uri):
     ["https://example.com:abc/report", "https://[2001:db8::1]:abc", "https://example.com:+8443"],
 )
 def test_form_uri_rejects_nonnumeric_ports(uri):
+    rejected(accept({"name": "Bob", "site": uri}))
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://[zz]/report",
+        "https://[]/report",
+        "https://[1.2.3.4]/report",
+        "https://[v]/report",
+        "https://[v1]/report",
+        "https://[vG.x]/report",
+        "https://[::1]x/report",
+        "https://[2001:db8::1/report",
+    ],
+)
+def test_form_uri_rejects_invalid_ip_literals(uri):
+    # RFC 3986 3.2.2: a bracketed host is an IPv6 address or an IPvFuture literal.
     rejected(accept({"name": "Bob", "site": uri}))
 
 
