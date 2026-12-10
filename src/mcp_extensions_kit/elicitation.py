@@ -109,7 +109,9 @@ _TIME = re.compile(r"([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?(?:[Zz]|[+-]([
 _URI_CHARS = re.compile(r"(?:[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=]|%[0-9A-Fa-f]{2})*")
 _URI_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
 _URI_AUTHORITY_END = re.compile(r"[/#?]")
-_URI_AUTHORITY = re.compile(r"(?:[^@]*@)?(?:\[[^\[\]@]*\]|[^:\[\]@]*)(?::[0-9]*)?")
+_URI_AUTHORITY = re.compile(r"(?:[^@]*@)?(\[[^\[\]@]*\]|[^:\[\]@]*)(?::[0-9]*)?")
+# RFC 3986 3.2.2 IPvFuture: "v" 1*HEXDIG "." 1*(unreserved / sub-delims / ":").
+_IPVFUTURE = re.compile(r"[vV][0-9A-Fa-f]+\.[A-Za-z0-9\-._~!$&'()*+,;=:]+")
 
 
 def _valid_email(value: str) -> bool:
@@ -132,7 +134,24 @@ def _valid_uri(value: str) -> bool:
         return True
     # RFC 3986 allows an empty port and limits a nonempty one to decimal digits.
     authority = _URI_AUTHORITY_END.split(remainder[2:], maxsplit=1)[0]
-    return bool(_URI_AUTHORITY.fullmatch(authority))
+    match = _URI_AUTHORITY.fullmatch(authority)
+    if match is None:
+        return False
+    host = match.group(1)
+    # A bracketed host is an IP-literal: an IPv6 address or an IPvFuture, nothing else.
+    return not host.startswith("[") or _valid_ip_literal(host)
+
+
+def _valid_ip_literal(host: str) -> bool:
+    """RFC 3986 3.2.2: the text between the brackets is an IPv6 address or an IPvFuture."""
+    inner = host[1:-1]
+    if _IPVFUTURE.fullmatch(inner):
+        return True
+    try:
+        ipaddress.IPv6Address(inner)
+    except ValueError:
+        return False
+    return True
 
 
 def _valid_date(value: str) -> bool:
